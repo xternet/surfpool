@@ -4387,10 +4387,9 @@ mod tests {
         let pk = Pubkey::new_unique();
         let lamports = LAMPORTS_PER_SOL;
         let setup = TestSetup::new_with_serial_vm_executor(SurfpoolFullRpc);
-        setup
-            .context
-            .svm_locker
-            .with_svm_writer(|svm_writer| svm_writer.inner.set_sigverify(false));
+        setup.context.svm_locker.with_svm_writer(|svm_writer| {
+            svm_writer.inner.local_mut_for_tests().set_sigverify(false)
+        });
         let recent_blockhash = setup
             .context
             .svm_locker
@@ -4471,10 +4470,9 @@ mod tests {
                 None,
             )
             .unwrap();
-        setup
-            .context
-            .svm_locker
-            .with_svm_writer(|svm_writer| svm_writer.inner.set_sigverify(false));
+        setup.context.svm_locker.with_svm_writer(|svm_writer| {
+            svm_writer.inner.local_mut_for_tests().set_sigverify(false)
+        });
 
         //build_legacy_transaction
         let mut msg = LegacyMessage::new(
@@ -7723,7 +7721,9 @@ mod tests {
             let tx = build_transaction_with_invalid_blockhash(&payer, &recipient, lamports);
             assert!(
                 !setup.context.svm_locker.with_svm_reader(|svm_reader| {
-                    svm_reader.check_blockhash_is_recent(tx.message.recent_blockhash())
+                    svm_reader
+                        .check_blockhash_is_recent(tx.message.recent_blockhash())
+                        .unwrap()
                 }),
                 "test transaction should use a non-recent blockhash"
             );
@@ -7780,7 +7780,9 @@ mod tests {
             let tx = build_transaction_with_invalid_blockhash(&payer, &recipient, lamports);
             assert!(
                 !setup.context.svm_locker.with_svm_reader(|svm_reader| {
-                    svm_reader.check_blockhash_is_recent(tx.message.recent_blockhash())
+                    svm_reader
+                        .check_blockhash_is_recent(tx.message.recent_blockhash())
+                        .unwrap()
                 }),
                 "test transaction should use a non-recent blockhash"
             );
