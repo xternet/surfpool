@@ -2,7 +2,6 @@ use std::any::type_name;
 
 use base64::prelude::*;
 use jsonrpc_core::{Error, Result};
-use litesvm::types::TransactionMetadata;
 pub(crate) use solana_client::rpc_request::{
     MAX_GET_INFLATION_REWARD_ADDRESSES, MAX_GET_SIGNATURE_STATUSES_QUERY_ITEMS,
     MAX_MULTIPLE_ACCOUNTS,
@@ -25,7 +24,7 @@ use solana_transaction::versioned::{
 };
 use solana_transaction_status::{TransactionBinaryEncoding, UiTransactionEncoding};
 
-use crate::error::{SurfpoolError, SurfpoolResult};
+use crate::{error::{SurfpoolError, SurfpoolResult}, surfnet::backend::TransactionMetadata};
 
 pub fn convert_transaction_metadata_from_canonical(
     transaction_metadata: &TransactionMetadata,

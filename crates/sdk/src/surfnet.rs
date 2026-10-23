@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use solana_commitment_config::CommitmentConfig;
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
@@ -18,7 +18,7 @@ use surfpool_core::{
 };
 use surfpool_types::{
     AccountSnapshot, BlockProductionMode, CheatcodeFilter, DEFAULT_PROFILING_MAP_CAPACITY,
-    RpcConfig, SimnetCommand, SimnetConfig, SimnetEvent, SurfpoolConfig, SvmFeatureConfig,
+    HistoricalSessionOptions, HistoricalSimnetConfig, RpcConfig, SimnetCommand, SimnetConfig, SimnetEvent, SurfpoolConfig, SvmFeatureConfig,
 };
 
 use crate::{
@@ -52,6 +52,7 @@ pub struct SurfnetBuilder {
     skip_blockhash_check: bool,
     payer: Option<Keypair>,
     feature_config: SvmFeatureConfig,
+    historical: Option<HistoricalSessionOptions>,
     cheatcode_lock: Option<CheatcodeFilter>,
     snapshots: Vec<SnapshotSource>,
     instruction_profiling: bool,
@@ -80,6 +81,7 @@ impl Default for SurfnetBuilder {
             snapshots: vec![],
             instruction_profiling: true,
             max_profiles: DEFAULT_PROFILING_MAP_CAPACITY,
+            historical: None,
         }
     }
 }
@@ -102,6 +104,14 @@ impl SurfnetBuilder {
     /// At least 1.
     pub fn max_profiles(mut self, max: usize) -> Self {
         self.max_profiles = max.max(1);
+        self
+    }
+
+    /// Fork historical state: SVM Replay executes the surfnet from the boundary in `options`
+    /// (after a transaction or slot), with no datasource. The payer is funded with a local
+    /// account definition, not an airdrop.
+    pub fn historical(mut self, options: HistoricalSessionOptions) -> Self {
+        self.historical = Some(options);
         self
     }
 
@@ -247,6 +257,7 @@ impl SurfnetBuilder {
             snapshots,
             instruction_profiling,
             max_profiles,
+            historical,
         } = self;
         if let Some(lock) = &cheatcode_lock {
             lock.validate()
@@ -254,12 +265,30 @@ impl SurfnetBuilder {
         }
         let payer = payer.unwrap_or_else(Keypair::new);
         let snapshot = merge_snapshots(snapshots)?;
+        let historical = historical
+            .map(HistoricalSimnetConfig::session)
+            .transpose()
+            .map_err(SurfnetError::Runtime)?;
+        if historical.is_some()
+            && (remote_rpc_url.is_some()
+                || skip_blockhash_check
+                || feature_config != SvmFeatureConfig::default())
+        {
+            return Err(SurfnetError::Runtime(
+                "a historical surfnet has no datasource and takes its features and admission rules from SVM Replay".into(),
+            ));
+        }
 
         let bind_port = get_free_port()?;
         let ws_port = get_free_port()?;
         let bind_host = "127.0.0.1".to_string();
 
-        let mut startup_airdrop_addresses = vec![payer.pubkey()];
+        // A historical fork knows no new random key without an archive lookup: its payer is
+        // defined locally once the fork is ready instead of airdropped.
+        let mut startup_airdrop_addresses = match historical {
+            Some(_) => vec![],
+            None => vec![payer.pubkey()],
+        };
         startup_airdrop_addresses.extend(airdrop_addresses);
         // Startup airdrops land before the snapshot loads, so an address the
         // snapshot restores keeps its restored balance: only wait for the rest.
@@ -275,7 +304,7 @@ impl SurfnetBuilder {
         // ready with no pending compat entry).
         let surfpool_config = SurfpoolConfig {
             simnets: vec![SimnetConfig {
-                offline_mode,
+                offline_mode: offline_mode || historical.is_some(),
                 remote_rpc_url,
                 slot_time: slot_time_ms,
                 block_production_mode,
@@ -308,15 +337,17 @@ impl SurfnetBuilder {
             log_bytes_limit: surfpool_config.simnets[0].log_bytes_limit,
             feature_config,
             skip_blockhash_check,
+            historical: historical.clone(),
         };
         let (instance, simnet_events_rx) = SurfnetInstance::open(None, svm_config)
             .map_err(|e| SurfnetError::Runtime(format!("failed to initialize Surfnet SVM: {e}")))?;
         let (simnet_commands_tx, simnet_commands_rx) = crossbeam_channel::unbounded();
 
-        let svm_locker = instance.locker().clone();
+        let svm_locker = instance.locker().cloned();
         let simnet_commands_tx_clone = simnet_commands_tx.clone();
+        let simnet_events_tx = instance.simnet_events_tx();
 
-        let _handle = std::thread::Builder::new()
+        let runloop = std::thread::Builder::new()
             .name("surfnet-sdk".into())
             .spawn(move || {
                 let future = instance.run(
@@ -326,19 +357,19 @@ impl SurfnetBuilder {
                 );
                 if let Err(e) = hiro_system_kit::nestable_block_on(future) {
                     log::error!("Surfnet exited with error: {e}");
+                    // Startup waits for this: nothing else ends that wait once the runloop fails.
+                    simnet_events_tx.aborted(e.to_string());
                 }
             })
             .map_err(|e| SurfnetError::Runtime(e.to_string()))?;
 
-        // Wait for the runtime to signal ready
-        wait_for_ready(&simnet_events_rx)?;
-        wait_for_startup_airdrops(
-            &rpc_url,
-            &startup_airdrop_addresses_for_rpc,
-            airdrop_lamports,
-        )?;
-
-        Ok(Surfnet {
+        // Wait for the runtime to signal ready; whatever still runs of a surfnet that failed
+        // to start is stopped with it.
+        if let Err(error) = wait_for_ready(&simnet_events_rx, &runloop) {
+            let _ = simnet_commands_tx.send(SimnetCommand::Terminate(None));
+            return Err(error);
+        }
+        let mut surfnet = Surfnet {
             rpc_url,
             ws_url,
             payer,
@@ -347,7 +378,28 @@ impl SurfnetBuilder {
             svm_locker,
             instance_id: uuid::Uuid::new_v4().to_string(),
             stopped: false,
-        })
+        };
+        // A surfnet whose startup funding failed is stopped: no caller holds it to stop it.
+        let funded = match historical {
+            Some(_) => {
+                define_historical_payer(&surfnet.rpc_url, &surfnet.payer.pubkey(), airdrop_lamports)
+            }
+            None => Ok(()),
+        }
+        .and_then(|()| {
+            wait_for_startup_airdrops(
+                &surfnet.rpc_url,
+                &startup_airdrop_addresses_for_rpc,
+                airdrop_lamports,
+            )
+        });
+        if let Err(error) = funded {
+            if let Err(stop) = surfnet.stop() {
+                log::error!("Surfnet that failed to start did not stop cleanly: {stop}");
+            }
+            return Err(error);
+        }
+        Ok(surfnet)
     }
 }
 
@@ -366,7 +418,8 @@ pub struct Surfnet {
     simnet_commands_tx: Sender<SimnetCommand>,
     simnet_events_rx: Receiver<SimnetEvent>,
     #[allow(dead_code)] // retained for future direct profiling access
-    svm_locker: SurfnetSvmLocker,
+    // None for a historical instance: its state is built on the fork when it runs.
+    svm_locker: Option<SurfnetSvmLocker>,
     instance_id: String,
     stopped: bool,
 }
@@ -530,24 +583,65 @@ fn get_free_port() -> SurfnetResult<u16> {
     Ok(port)
 }
 
-fn wait_for_ready(events_rx: &Receiver<SimnetEvent>) -> SurfnetResult<()> {
+/// Waits for the runloop to start. A runloop that ends first (an error or a panic) is a
+/// failed startup, never a wait without end: this side holds an events sender too.
+fn wait_for_ready(
+    events_rx: &Receiver<SimnetEvent>,
+    runloop: &std::thread::JoinHandle<()>,
+) -> SurfnetResult<()> {
     loop {
-        match events_rx.recv() {
-            Ok(SimnetEvent::CoreStarted(_)) => return Ok(()),
-            Ok(SimnetEvent::Aborted(err)) => return Err(SurfnetError::Aborted(err)),
-            Ok(SimnetEvent::Shutdown) => {
-                return Err(SurfnetError::Aborted(
-                    "surfnet shut down during startup".into(),
-                ));
-            }
-            Ok(_) => continue,
+        let event = match events_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) if !runloop.is_finished() => continue,
+            // A finished runloop's last events are already queued.
+            Err(RecvTimeoutError::Timeout) => match events_rx.try_recv() {
+                Ok(event) => event,
+                Err(_) => {
+                    return Err(SurfnetError::Aborted(
+                        "the surfnet runloop ended during startup".into(),
+                    ));
+                }
+            },
             Err(e) => {
                 return Err(SurfnetError::Startup(format!(
                     "events channel closed unexpectedly: {e}"
                 )));
             }
+        };
+        match event {
+            SimnetEvent::CoreStarted(_) => return Ok(()),
+            SimnetEvent::Aborted(err) => return Err(SurfnetError::Aborted(err)),
+            SimnetEvent::Shutdown => {
+                return Err(SurfnetError::Aborted(
+                    "surfnet shut down during startup".into(),
+                ));
+            }
+            _ => continue,
         }
     }
+}
+
+/// Defines the payer as a new system account on a historical fork: a complete local
+/// definition, not an airdrop that would first need the key's archived image.
+fn define_historical_payer(rpc_url: &str, payer: &Pubkey, lamports: u64) -> SurfnetResult<()> {
+    let client = RpcClient::new(rpc_url.to_string());
+    client
+        .send::<serde_json::Value>(
+            solana_client::rpc_request::RpcRequest::Custom {
+                method: "surfnet_setAccount",
+            },
+            serde_json::json!([payer.to_string(), {
+                "lamports": lamports,
+                "owner": "11111111111111111111111111111111",
+                "data": "",
+                "executable": false,
+                "rentEpoch": 0
+            }]),
+        )
+        .map_err(|e| {
+            SurfnetError::Runtime(format!("failed to define the historical payer: {e}"))
+        })?;
+    Ok(())
 }
 
 fn wait_for_startup_airdrops(

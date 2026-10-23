@@ -79,6 +79,23 @@ pub fn run_command(surfnet_id: u16, rpc_port: u16, ws_port: u16) -> StartSurfnet
 }
 
 pub fn run_headless(surfnet_id: u16, rpc_port: u16, ws_port: u16) -> StartSurfnetResponse {
+    run_headless_with_config(
+        surfnet_id,
+        rpc_port,
+        ws_port,
+        SimnetConfig {
+            expiry: Some(15 * 60 * 1000),
+            ..Default::default()
+        },
+    )
+}
+
+fn run_headless_with_config(
+    surfnet_id: u16,
+    rpc_port: u16,
+    ws_port: u16,
+    simnet_config: SimnetConfig,
+) -> StartSurfnetResponse {
     let (instance, simnet_events_rx) =
         match SurfnetInstance::open(None, SurfnetSvmConfig::default()) {
             Ok(opened) => opened,
@@ -91,7 +108,7 @@ pub fn run_headless(surfnet_id: u16, rpc_port: u16, ws_port: u16) -> StartSurfne
 
     let (simnet_commands_tx, simnet_commands_rx) = crossbeam_channel::unbounded();
 
-    let simnet_events_tx = instance.locker().simnet_events_tx();
+    let simnet_events_tx = instance.simnet_events_tx();
 
     // The default StartupPlanner::Runloop makes the runloop seal an empty
     // startup plan before announcing Ready, so this embedded surfnet reads
@@ -100,7 +117,7 @@ pub fn run_headless(surfnet_id: u16, rpc_port: u16, ws_port: u16) -> StartSurfne
     config.rpc.bind_port = rpc_port;
     config.rpc.ws_port = ws_port;
 
-    config.simnets = vec![SimnetConfig::default()];
+    config.simnets = vec![simnet_config];
 
     let handle = hiro_system_kit::thread_named("surfnet").spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -254,7 +271,17 @@ mod tests {
         let rpc_port = free_port();
         let ws_port = free_port();
 
-        let response = run_headless(1, rpc_port, ws_port);
+        let response = run_headless_with_config(
+            1,
+            rpc_port,
+            ws_port,
+            SimnetConfig {
+                offline_mode: true,
+                remote_rpc_url: None,
+                expiry: Some(15 * 60 * 1000),
+                ..Default::default()
+            },
+        );
         assert!(
             response.error.is_none(),
             "surfnet failed to start: {:?}",
