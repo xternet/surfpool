@@ -1816,6 +1816,12 @@ impl Full for SurfpoolFullRpc {
             };
             ctx.svm_locker
                 .read_slot(Some(preflight_commitment), config.base.min_context_slot)?;
+            if ctx.svm_locker.is_historical() && config.skip_sig_verify == Some(true) {
+                return Err(crate::surfnet::backend::engine_owned(
+                    "skipping signatures for a live send",
+                )
+                .into());
+            }
 
             if !config.base.skip_preflight {
                 // Agave verifies the signatures, then simulates at the preflight bank: lifetime
