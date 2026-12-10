@@ -35,7 +35,7 @@ use crate::{
     },
     surfnet::{
         AccountSource, GetAccountResult, locker::SvmAccessContext,
-        surfnet_lite_svm::reject_managed_sysvar, svm::AccountUpdatePolicy,
+        backend::local::reject_managed_sysvar, svm::AccountUpdatePolicy,
     },
     types::{
         MintAccount, TimeTravelConfig, TokenAccount, build_confidential_mint_data,

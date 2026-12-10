@@ -462,11 +462,6 @@ impl SurfnetSvmLocker {
             latest_blockhash,
             inner?,
         ))
-    /// Retrieves a local account from the SVM cache, returning a contextualized result.
-    pub fn get_account_local(&self, pubkey: &Pubkey) -> SvmAccessContext<GetAccountResult> {
-        self.with_contextualized_svm_reader(|svm_reader| {
-            return svm_reader.inner.get_account_result(pubkey).unwrap();
-        })
     }
 
     /// Attempts local retrieval, then fetches from remote if missing, returning a contextualized result.
@@ -895,12 +890,14 @@ impl SurfnetSvmLocker {
                         u64::from_le_bytes(bytes.try_into().expect("8 bytes"))
                     }) {
                         Some(last_restart_slot) => {
-                            svm.inner.set_sysvar(
-                                &solana_sysvar::last_restart_slot::LastRestartSlot {
-                                    last_restart_slot,
-                                },
-                            );
-                            loaded_count += 1;
+                            let restart = solana_sysvar::last_restart_slot::LastRestartSlot { last_restart_slot };
+                            match svm.apply_local_last_restart_slot(&restart) {
+                                Ok(()) => loaded_count += 1,
+                                Err(e) => {
+                                    if strict { errors.push(e.to_string()); }
+                                    let _ = svm.simnet_events_tx.warn(e.to_string());
+                                }
+                            }
                         }
                         None => {
                             let message = format!(
@@ -945,7 +942,15 @@ impl SurfnetSvmLocker {
                 // LiteSVM rejects an account (for example, an incomplete program).
                 // A DB hit alone must not produce a Geyser startup update for an
                 // account that is not actually available in the live SVM.
-                let Some(account) = svm.inner.get_account_no_db(&pubkey) else {
+                let account = match svm.inner.get_account_no_db(&pubkey) {
+                    Ok(account) => account,
+                    Err(e) => {
+                        if strict { errors.push(e.to_string()); }
+                        let _ = svm.simnet_events_tx.warn(e.to_string());
+                        continue;
+                    }
+                };
+                let Some(account) = account else {
                     if strict {
                         errors.push(format!(
                             "account '{}': absent from live SVM after snapshot load",
@@ -985,7 +990,10 @@ impl SurfnetSvmLocker {
             for (program, requested_account) in accounts_to_validate {
                 // Preserve diagnostics for a program that could not be installed,
                 // while validating the actual account when hydration kept local state.
-                let account = svm.inner.get_account_no_db(&program).unwrap_or(requested_account);
+                let account = match svm.inner.get_account_no_db(&program) {
+                    Ok(account) => account.unwrap_or(requested_account),
+                    Err(e) => { errors.push(e.to_string()); continue; }
+                };
                 if !account.executable
                     || account.owner != solana_sdk_ids::bpf_loader_upgradeable::id()
                 {
@@ -1005,7 +1013,7 @@ impl SurfnetSvmLocker {
                         }
                     };
                 match svm.inner.get_account_no_db(&data_address) {
-                    Some(data)
+                    Ok(Some(data))
                         if data.owner == solana_sdk_ids::bpf_loader_upgradeable::id()
                             && !data.executable
                             && data.data.len()
@@ -1017,14 +1025,15 @@ impl SurfnetSvmLocker {
                                 ),
                                 Ok(UpgradeableLoaderState::ProgramData { .. })
                             ) => {}
-                    Some(_) => errors.push(format!(
+                    Ok(Some(_)) => errors.push(format!(
                         "upgradeable program '{}': invalid ProgramData account '{}' in live SVM",
                         program, data_address
                     )),
-                    None => errors.push(format!(
+                    Ok(None) => errors.push(format!(
                         "upgradeable program '{}': required ProgramData account '{}' absent from live SVM",
                         program, data_address
                     )),
+                    Err(e) => errors.push(e.to_string()),
                 }
             }
         });
@@ -2033,7 +2042,7 @@ impl SurfnetSvmLocker {
             latest_blockhash,
             latest_epoch_info,
             inner: mut combined,
-        } = self.get_signatures_for_address_local(pubkey, config);
+        } = self.get_signatures_for_address_local(pubkey, config)?;
         let limit = config.and_then(|c| c.limit).unwrap_or(1000);
         if combined.len() < limit {
             let (before_is_local, until_is_local) =
@@ -2150,10 +2159,13 @@ impl SurfnetSvmLocker {
             return Ok(local);
         }
         let encoded = historical_archive::encoded_transaction(&record, config)?;
+        let latest_slot = self.get_latest_absolute_slot();
+        let blocks_after = latest_slot.saturating_sub(encoded.slot);
         Ok(GetTransactionResult::found_transaction(
             *signature,
             encoded,
-            self.get_latest_absolute_slot(),
+            blocks_after,
+            latest_slot,
         )
         .finalized_on_historical_fork())
     }
@@ -2630,8 +2642,8 @@ impl SurfnetSvmLocker {
             }
             // Simulating runs the prefix against the live state without committing it, so no
             // sandbox copy of the SVM is needed.
-            let mut profile_result = self.with_svm_reader(|svm_reader| {
-                match svm_reader.simulate_transaction(partial_tx, false) {
+            let profile_result = self.with_svm_reader(|svm_reader| {
+                Ok::<_, SurfpoolError>(match svm_reader.simulate_transaction(partial_tx, false)? {
                     Ok(SimulatedTransactionInfo {
                         meta,
                         post_accounts,
@@ -2647,11 +2659,11 @@ impl SurfnetSvmLocker {
                                     Some(account) => {
                                         (account.lamports() > 0).then(|| account.into())
                                     }
-                                    None => svm_reader.inner.get_account_no_db(pubkey),
+                                    None => svm_reader.inner.get_account_no_db(pubkey)?,
                                 };
-                                (*pubkey, account)
+                                Ok((*pubkey, account))
                             })
-                            .collect();
+                            .collect::<SurfpoolResult<_>>()?;
                         ProfileResult::new(
                             pre_execution_capture_cursor,
                             post_execution_capture,
@@ -2667,8 +2679,15 @@ impl SurfnetSvmLocker {
                         Some(meta.logs),
                         Some(err.to_string()),
                     ),
-                }
+                })
             });
+            let mut profile_result = match profile_result {
+                Ok(profile) => profile,
+                Err(error) => {
+                    let _ = self.simnet_events_tx().error(format!("Instruction profiling failed: {error}"));
+                    return None;
+                }
+            };
 
             profile_result
                 .pre_execution_capture

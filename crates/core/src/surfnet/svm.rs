@@ -517,7 +517,7 @@ impl ReadSlot {
     /// Like Agave's `bank.get_epoch_info()` on the bank at this slot.
     pub fn epoch_info(self, svm: &SurfnetSvm) -> EpochInfo {
         let tip = &svm.latest_epoch_info;
-        let schedule = svm.inner.get_sysvar::<EpochSchedule>();
+        let schedule = svm.inner.epoch_schedule();
         let (epoch, slot_index) = schedule.get_epoch_and_slot_index(self.0);
         EpochInfo {
             epoch,
@@ -1704,12 +1704,12 @@ impl SurfnetSvm {
                     svm.genesis_slot = slot;
                     svm.set_latest_absolute_slot(slot);
                 }
-                svm.chain_tip = svm.new_blockhash();
+                svm.chain_tip = svm.new_blockhash()?;
                 svm.store_genesis_anchor()?;
             }
         }
         svm.register_builtin_template_idls();
-        svm.reconstruct_sysvars();
+        svm.reconstruct_sysvars()?;
 
         Ok(svm)
     }
@@ -1748,7 +1748,7 @@ impl SurfnetSvm {
         }
 
         // Reconstruct all sysvars (RecentBlockhashes, SlotHashes, Clock)
-        self.reconstruct_sysvars();
+        self.reconstruct_sysvars()?;
         Ok(())
     }
 
@@ -2029,6 +2029,7 @@ impl SurfnetSvm {
     /// leader's missed slots are: the block at `slot` is built on the last one, even if the open
     /// slot was itself a landing.
     pub(crate) fn travel_to(&mut self, slot: Slot) -> SurfpoolResult<()> {
+        let _ = self.local_vm()?;
         let open = self.get_latest_absolute_slot();
         // The block `slot` is built on: the last one before the open slot, or before `slot` if
         // it travels back.
@@ -2053,13 +2054,13 @@ impl SurfnetSvm {
         if slot > open {
             // The open slot's SlotHashes entry moves with it: the skipped slot holds none.
             let slot_hashes: Vec<_> = self
-                .inner
+                .local_vm()?
                 .get_sysvar::<SlotHashes>()
                 .iter()
                 .map(|&(key, hash)| (if key == open { slot } else { key }, hash))
                 .collect();
-            self.inner.set_sysvar(&SlotHashes::new(&slot_hashes));
-            self.announce_open_slot();
+            self.local_vm()?.set_sysvar(&SlotHashes::new(&slot_hashes));
+            self.announce_open_slot()?;
         }
         Ok(())
     }
@@ -2069,19 +2070,20 @@ impl SurfnetSvm {
     /// is by now, lands on the open slot: only its time changes. If the landing can't be
     /// recorded, nothing changes in memory.
     pub(crate) fn apply_time_travel(&mut self, clock: Clock) -> SurfpoolResult<EpochInfo> {
+        let _ = self.local_vm()?;
         let slot = clock.slot.max(self.get_latest_absolute_slot());
         let clock = Clock {
             slot,
-            epoch: self.inner.get_sysvar::<EpochSchedule>().get_epoch(slot),
+            epoch: self.inner.epoch_schedule().get_epoch(slot),
             ..clock
         };
         let previous = std::mem::replace(&mut self.updated_at, clock.unix_timestamp as u64 * 1_000);
-        let previous_clock = self.inner.get_sysvar::<Clock>();
+        let previous_clock = self.inner.clock();
         // The Clock is set before the landing is announced, so Geyser streams the landing's.
-        self.inner.set_sysvar(&clock);
+        self.apply_local_clock(&clock)?;
         if let Err(e) = self.travel_to(slot) {
             self.updated_at = previous;
-            self.inner.set_sysvar(&previous_clock);
+            self.apply_local_clock(&previous_clock)?;
             return Err(e);
         }
         self.simnet_events_tx.system_clock_updated(clock);
@@ -2195,7 +2197,7 @@ impl SurfnetSvm {
     /// Note: SyntheticBlockhash uses chain_tip.index (relative index), while SlotHashes
     /// and Clock use absolute slots (chain_tip.index + genesis_slot).
     #[allow(deprecated)]
-    pub fn reconstruct_sysvars(&mut self) {
+    pub fn reconstruct_sysvars(&mut self) -> SurfpoolResult<()> {
         use solana_slot_hashes::SlotHashes;
         use solana_sysvar::recent_blockhashes::{IterItem, RecentBlockhashes};
 
@@ -2219,7 +2221,7 @@ impl SurfnetSvm {
             .map(|(index, hash)| IterItem(index as u64, hash.hash(), 0))
             .collect();
         let recent_blockhashes = RecentBlockhashes::from_iter(recent_blockhashes_vec);
-        self.inner.set_sysvar(&recent_blockhashes);
+        self.local_vm()?.set_sysvar(&recent_blockhashes);
 
         // 2. Reconstruct SlotHashes as `new_blockhash` keys it: the open slot and each block before
         // it, newest first, up to 512, the open slot with the latest blockhash and each block one
@@ -2241,7 +2243,7 @@ impl SurfnetSvm {
             })
             .collect();
         let slot_hashes = SlotHashes::new(&slot_hashes_vec);
-        self.inner.set_sysvar(&slot_hashes);
+        self.local_vm()?.set_sysvar(&slot_hashes);
 
         // 3. Reconstruct Clock using absolute slot: the time the open slot opened at
         let unix_timestamp = self
@@ -2258,10 +2260,10 @@ impl SurfnetSvm {
                 current_absolute_slot,
                 unix_timestamp as i64,
                 None,
-                &self.inner.get_sysvar::<EpochSchedule>(),
+                &self.inner.epoch_schedule(),
             )
         };
-        self.inner.set_sysvar(&clock);
+        self.apply_local_clock(&clock)
     }
 
     /// Generates and sets a new blockhash, updating the RecentBlockhashes sysvar.
@@ -2269,20 +2271,20 @@ impl SurfnetSvm {
     /// # Returns
     /// A new `BlockIdentifier` for the updated blockhash.
     #[allow(deprecated)]
-    fn new_blockhash(&mut self) -> BlockIdentifier {
+    fn new_blockhash(&mut self) -> SurfpoolResult<BlockIdentifier> {
         use solana_slot_hashes::SlotHashes;
         use solana_sysvar::recent_blockhashes::{IterItem, RecentBlockhashes};
         // Backup the current block hashes
-        let recent_blockhashes_backup = self.inner.get_sysvar::<RecentBlockhashes>();
+        let recent_blockhashes_backup = self.local_vm()?.get_sysvar::<RecentBlockhashes>();
         let num_blockhashes_expected = recent_blockhashes_backup
             .len()
             .min(MAX_RECENT_BLOCKHASHES_STANDARD);
         // Invalidate the current block hash.
         // LiteSVM bug / feature: calling this method empties `sysvar::<RecentBlockhashes>()`
-        self.inner.expire_blockhash();
+        self.local_vm()?.expire_blockhash();
         // Rebuild recent blockhashes
         let mut recent_blockhashes = Vec::with_capacity(num_blockhashes_expected);
-        let recent_blockhashes_overriden = self.inner.get_sysvar::<RecentBlockhashes>();
+        let recent_blockhashes_overriden = self.local_vm()?.get_sysvar::<RecentBlockhashes>();
         let latest_entry = recent_blockhashes_overriden
             .first()
             .expect("Latest blockhash not found");
@@ -2308,23 +2310,23 @@ impl SurfnetSvm {
             ));
         }
 
-        self.inner
+        self.local_vm()?
             .set_sysvar(&RecentBlockhashes::from_iter(recent_blockhashes));
 
         // Surfpool's processed slot is the open one, where transactions run, so it has an entry,
         // as Agave's processed (frozen) slot has for the bank after it: the slot that opens next
         // holds the blockhash its transactions use. A time travel re-keys it to where it lands.
-        let mut slot_hashes = self.inner.get_sysvar::<SlotHashes>();
+        let mut slot_hashes = self.local_vm()?.get_sysvar::<SlotHashes>();
         slot_hashes.add(
             self.get_latest_absolute_slot() + 1,
             *new_synthetic_blockhash.hash(),
         );
-        self.inner.set_sysvar(&SlotHashes::new(&slot_hashes));
+        self.local_vm()?.set_sysvar(&SlotHashes::new(&slot_hashes));
 
-        BlockIdentifier::new(
+        Ok(BlockIdentifier::new(
             self.chain_tip.index + 1,
             new_synthetic_blockhash_str.as_str(),
-        )
+        ))
     }
 
     /// Checks if the provided blockhash is recent (present in the RecentBlockhashes sysvar).
@@ -2521,7 +2523,7 @@ impl SurfnetSvm {
     ) -> SurfpoolResult<Result<(), FailedTransactionMetadata>> {
         // The backend's signature rules; whether a signature was processed is Surfpool's store.
         self.inner
-            .verify_transaction(tx, &|signature| self.signature_is_processed(signature))
+            .verify_transaction(tx, &|tx| self.processed_slot(tx).is_some())
     }
 
     /// Whether Surfpool's transaction store holds the signature as processed.
@@ -2869,7 +2871,7 @@ impl SurfnetSvm {
         self.last_checkpoint_slot = self.genesis_slot;
         self.store_genesis_anchor()?;
         self.recent_blockhashes.clear();
-        self.announce_open_slot();
+        self.announce_open_slot()?;
 
         Ok(())
     }
@@ -3023,7 +3025,8 @@ impl SurfnetSvm {
             // use the separate disposable profiling path, never a live send.
             self.transactions_processed += 1;
             let transactions = &self.transactions;
-            let is_processed = |signature: &Signature| {
+            let is_processed = |tx: &VersionedTransaction| {
+                let Some(signature) = tx.signatures.first() else { return false; };
                 matches!(
                     transactions.get(&signature.to_string()),
                     Ok(Some(SurfnetTransactionStatus::Processed(_)))
@@ -3206,7 +3209,7 @@ impl SurfnetSvm {
         tx: VersionedTransaction,
         sigverify: bool,
     ) -> SurfpoolResult<Result<SimulatedTransactionInfo, FailedTransactionMetadata>> {
-        let is_processed = |signature: &Signature| self.signature_is_processed(signature);
+        let is_processed = |tx: &VersionedTransaction| self.processed_slot(tx).is_some();
         let admission = Admission {
             sigverify: sigverify.then_some(&is_processed as IsProcessed<'_>),
             skip_blockhash_check: self.skip_blockhash_check,
@@ -3584,16 +3587,14 @@ impl SurfnetSvm {
 
         // Agave writes SlotHistory and RecentBlockhashes as it freezes a block. Yellowstone
         // publishes a block only once it has seen them, along with the slot's Clock and SlotHashes.
-        let mut slot_history = self.inner.get_sysvar::<SlotHistory>();
-        slot_history.add(slot);
-        self.inner.set_sysvar(&slot_history);
-        self.stream_sysvars(
+        self.record_local_slot_history(slot)?;
+        self.stream_local_sysvars(
             slot,
             [
                 solana_sdk_ids::sysvar::slot_history::ID,
                 solana_sdk_ids::sysvar::recent_blockhashes::ID,
             ],
-        );
+        )?;
 
         // The block's entry goes before its metadata: Yellowstone drops the metadata of an empty
         // block whose entry arrives after it.
@@ -3662,8 +3663,8 @@ impl SurfnetSvm {
         self.emit_slot_status(slot, None, GeyserSlotStatus::Confirmed, slots_update_ts);
         self.notify_block_subscribers(slot, CommitmentLevel::Confirmed);
 
-        let epoch_schedule = self.inner.get_sysvar::<EpochSchedule>();
-        let mut closed = self.inner.get_sysvar::<Clock>();
+        let epoch_schedule = self.inner.epoch_schedule();
+        let mut closed = self.inner.clock();
         // Under Alpenglow the footer of an epoch's first block starts the epoch at the time the
         // block ended, the time the next slot opens at (`Bank::update_clock_from_footer`).
         if self
@@ -3702,7 +3703,7 @@ impl SurfnetSvm {
         }
 
         // The next slot is announced last, so none of its data can precede it.
-        self.announce_open_slot();
+        self.announce_open_slot()?;
 
         // Evict the accounts marked as streamed from cache to enforce them to be fetched again
         let accounts_to_reset: Vec<_> = self.streamed_accounts.into_iter()?.collect();
@@ -4979,7 +4980,7 @@ impl SurfnetSvm {
 
     /// Sends a slot status to Geyser plugins and mirrors it to `slotsUpdatesSubscribe`, so the
     /// two streams can't disagree.
-    fn emit_slot_status(
+    pub(super) fn emit_slot_status(
         &mut self,
         slot: Slot,
         parent: Option<Slot>,
@@ -5015,35 +5016,36 @@ impl SurfnetSvm {
     /// bank: at startup, after each block, after a time travel and a reset. A skipped slot gets
     /// none. Geyser first receives the Clock and SlotHashes sysvars as the open slot's account
     /// writes, as Agave writes them while it creates the bank.
-    pub fn announce_open_slot(&mut self) {
+    pub fn announce_open_slot(&mut self) -> SurfpoolResult<()> {
         let slot = self.get_latest_absolute_slot();
-        let parent = self.parent_slot(slot);
+        let parent = if self.inner.is_historical() {
+            match &self.historical_open_block {
+                Some((open, header)) if *open == slot => header.parent_slot,
+                _ => {
+                    return Err(SurfpoolError::historical(
+                        "SESSION_INTEGRITY",
+                        "the historical slot announcement lacks its matching open block",
+                        None,
+                    ));
+                }
+            }
+        } else {
+            self.parent_slot(slot)
+        };
         let root = self.slot_for_commitment(&CommitmentConfig::finalized());
         self.notify_slot_subscribers(slot, parent, root);
-        self.stream_sysvars(
-            slot,
-            [
-                solana_sdk_ids::sysvar::clock::ID,
-                solana_sdk_ids::sysvar::slot_hashes::ID,
-            ],
-        );
+        if !self.inner.is_historical() {
+            self.stream_local_sysvars(
+                slot,
+                [
+                    solana_sdk_ids::sysvar::clock::ID,
+                    solana_sdk_ids::sysvar::slot_hashes::ID,
+                ],
+            )?;
+        }
         let timestamp = Utc::now().timestamp_millis().max(0) as u64;
         self.emit_slot_status(slot, Some(parent), GeyserSlotStatus::CreatedBank, timestamp);
-    }
-
-    /// Sends the current accounts of `sysvars` to Geyser plugins as account writes in `slot`.
-    fn stream_sysvars(&mut self, slot: Slot, sysvars: [Pubkey; 2]) {
-        for pubkey in sysvars {
-            let Some(account) = self.inner.get_account_no_db(&pubkey) else {
-                continue;
-            };
-            let write_version = self.increment_write_version();
-            self.geyser_events_tx
-                .send(GeyserEvent::UpdateAccount(
-                    GeyserAccountUpdate::block_update(pubkey, account, slot, write_version),
-                ))
-                .ok();
-        }
+        Ok(())
     }
 
     pub fn write_simulated_profile_result(

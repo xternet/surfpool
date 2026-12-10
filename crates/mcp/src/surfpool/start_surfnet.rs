@@ -83,10 +83,7 @@ pub fn run_headless(surfnet_id: u16, rpc_port: u16, ws_port: u16) -> StartSurfne
         surfnet_id,
         rpc_port,
         ws_port,
-        SimnetConfig {
-            expiry: Some(15 * 60 * 1000),
-            ..Default::default()
-        },
+        SimnetConfig::default(),
     )
 }
 
@@ -278,7 +275,6 @@ mod tests {
             SimnetConfig {
                 offline_mode: true,
                 remote_rpc_url: None,
-                expiry: Some(15 * 60 * 1000),
                 ..Default::default()
             },
         );

@@ -24,12 +24,10 @@ use crate::{
     types::{GeyserAccountUpdate, SyntheticBlockhash},
 };
 
-mod time_travel;
-
 impl SurfnetSvm {
     /// The local VM this policy acts on. A historical fork refuses it: its clock, blockhashes and
     /// sysvars move only inside SVM Replay.
-    fn local_vm(&mut self) -> SurfpoolResult<&mut LocalBackend> {
+    pub(super) fn local_vm(&mut self) -> SurfpoolResult<&mut LocalBackend> {
         self.inner.local_mut().ok_or_else(|| {
             SurfpoolError::historical(
                 "UNSUPPORTED_IN_HISTORICAL_MODE",
@@ -37,140 +35,6 @@ impl SurfnetSvm {
                 None,
             )
         })
-    }
-
-    /// Reconstructs RecentBlockhashes, SlotHashes, and Clock sysvars deterministically
-    /// from the current slot. Called on startup and after garbage collection to ensure
-    /// consistent sysvar state without requiring database persistence.
-    ///
-    /// Note: SyntheticBlockhash uses chain_tip.index (relative index), while SlotHashes
-    /// and Clock use absolute slots (chain_tip.index + genesis_slot).
-    #[allow(deprecated)]
-    pub fn reconstruct_sysvars(&mut self) -> SurfpoolResult<()> {
-        use solana_slot_hashes::SlotHashes;
-        use solana_sysvar::recent_blockhashes::{IterItem, RecentBlockhashes};
-
-        let current_index = self.chain_tip.index;
-        let current_absolute_slot = self.get_latest_absolute_slot();
-
-        // Calculate range for blockhashes - use relative indices for SyntheticBlockhash
-        let start_index = current_index.saturating_sub(MAX_RECENT_BLOCKHASHES_STANDARD as u64 - 1);
-
-        // Generate all synthetic blockhashes using relative indices (chain_tip.index style)
-        // This matches how new_blockhash() generates hashes
-        let synthetic_hashes: Vec<_> = (start_index..=current_index)
-            .rev()
-            .map(SyntheticBlockhash::new)
-            .collect();
-
-        // 1. Reconstruct RecentBlockhashes (last 150 blockhashes)
-        let recent_blockhashes_vec: Vec<_> = synthetic_hashes
-            .iter()
-            .enumerate()
-            .map(|(index, hash)| IterItem(index as u64, hash.hash(), 0))
-            .collect();
-        let recent_blockhashes = RecentBlockhashes::from_iter(recent_blockhashes_vec);
-        self.local_vm()?.set_sysvar(&recent_blockhashes);
-
-        // 2. Reconstruct SlotHashes - maps absolute slots to blockhashes.
-        // The local ledger starts at genesis_slot, but finalized commitment is
-        // reported using the active finalization depth. During the
-        // initial warmup this points before genesis_slot, so seed those
-        // synthetic slots into SlotHashes while preserving the local hash
-        // mapping for genesis_slot and later.
-        let finalized =
-            self.slot_for_commitment(&solana_commitment_config::CommitmentConfig::finalized());
-        let runs = self.block_runs(self.genesis_slot.min(finalized), current_absolute_slot);
-        let slot_hashes_vec: Vec<_> = runs
-            .into_iter()
-            .rev()
-            .flat_map(|run| run.rev())
-            .take(MAX_SLOT_HASHES_ENTRIES)
-            .zip(1..)
-            .map(|(slot, depth)| {
-                let index = current_index.wrapping_sub(depth);
-                (slot, *SyntheticBlockhash::new(index).hash())
-            })
-            .collect();
-        let slot_hashes = SlotHashes::new(&slot_hashes_vec);
-        self.local_vm()?.set_sysvar(&slot_hashes);
-
-        // 3. Reconstruct Clock using absolute slot
-        let unix_timestamp = self
-            .calculate_block_time_for_slot(current_absolute_slot)
-            .saturating_sub(self.block_time_lag())
-            / 1_000;
-        let clock = Clock {
-            epoch_start_timestamp: (unix_timestamp as i64).min((self.updated_at / 1_000) as i64),
-            ..clock_for_slot(
-                current_absolute_slot,
-                unix_timestamp as i64,
-                None,
-                &self.inner.epoch_schedule(),
-            )
-        };
-        self.local_vm()?.set_sysvar(&clock);
-        Ok(())
-    }
-
-    /// Generates and sets a new blockhash, updating the RecentBlockhashes sysvar.
-    ///
-    /// # Returns
-    /// A new `BlockIdentifier` for the updated blockhash.
-    #[allow(deprecated)]
-    pub(super) fn new_blockhash(&mut self) -> SurfpoolResult<BlockIdentifier> {
-        use solana_slot_hashes::SlotHashes;
-        use solana_sysvar::recent_blockhashes::{IterItem, RecentBlockhashes};
-        // Backup the current block hashes
-        let recent_blockhashes_backup = self.local_vm()?.get_sysvar::<RecentBlockhashes>();
-        let num_blockhashes_expected = recent_blockhashes_backup
-            .len()
-            .min(MAX_RECENT_BLOCKHASHES_STANDARD);
-        // Invalidate the current block hash.
-        // LiteSVM bug / feature: calling this method empties `sysvar::<RecentBlockhashes>()`
-        self.local_vm()?.expire_blockhash();
-        // Rebuild recent blockhashes
-        let mut recent_blockhashes = Vec::with_capacity(num_blockhashes_expected);
-        let recent_blockhashes_overriden = self.local_vm()?.get_sysvar::<RecentBlockhashes>();
-        let latest_entry = recent_blockhashes_overriden
-            .first()
-            .expect("Latest blockhash not found");
-
-        let new_synthetic_blockhash = SyntheticBlockhash::new(self.chain_tip.index);
-        let new_synthetic_blockhash_str = new_synthetic_blockhash.to_string();
-
-        recent_blockhashes.push(IterItem(
-            0,
-            new_synthetic_blockhash.hash(),
-            latest_entry.fee_calculator.lamports_per_signature,
-        ));
-
-        // Append the previous blockhashes, ignoring the first one
-        for (index, entry) in recent_blockhashes_backup.iter().enumerate() {
-            if recent_blockhashes.len() >= MAX_RECENT_BLOCKHASHES_STANDARD {
-                break;
-            }
-            recent_blockhashes.push(IterItem(
-                (index + 1) as u64,
-                &entry.blockhash,
-                entry.fee_calculator.lamports_per_signature,
-            ));
-        }
-
-        self.local_vm()?
-            .set_sysvar(&RecentBlockhashes::from_iter(recent_blockhashes));
-
-        let mut slot_hashes = self.local_vm()?.get_sysvar::<SlotHashes>();
-        slot_hashes.add(
-            self.get_latest_absolute_slot() + 1,
-            *new_synthetic_blockhash.hash(),
-        );
-        self.local_vm()?.set_sysvar(&SlotHashes::new(&slot_hashes));
-
-        Ok(BlockIdentifier::new(
-            self.chain_tip.index + 1,
-            new_synthetic_blockhash_str.as_str(),
-        ))
     }
 
     /// Records a closed local slot before Geyser receives the block's metadata.

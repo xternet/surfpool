@@ -302,8 +302,8 @@ pub async fn start_local_surfnet_runloop(
     // send data for a slot they don't track yet.
     svm_locker.with_svm_writer(|svm| {
         let _ = svm.geyser_events_tx.send(GeyserEvent::EndOfStartup);
-        svm.announce_open_slot();
-    });
+        svm.announce_open_slot()
+    })?;
 
     let tpu_server = start_tpu_quic_server(&config.rpc, &simnet_commands_tx, &svm_locker)?;
     // Before the RPC servers start: `getClusterNodes` advertises the port TPU actually bound.
@@ -572,14 +572,8 @@ pub async fn start_block_production_runloop(
                             .await
                             .map_err(|e| e.to_string());
 
-                        // Send confirmation back (none when the clock could not be applied)
-                        match applied {
-                            Ok(epoch_info) => {
-                                let _ = response_tx.send(epoch_info);
-                            }
-                            Err(e) => svm_locker
-                                .simnet_events_tx()
-                                .error(format!("Failed to apply the clock: {e}")),
+                        if let Err(error) = response_tx.send(applied) {
+                            svm_locker.simnet_events_tx().error(format!("Failed to return the clock result: {error}"));
                         }
                     }
                     SimnetCommand::UpdateBlockProductionMode(update) => {

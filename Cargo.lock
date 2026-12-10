@@ -12150,6 +12150,7 @@ name = "surfpool-sdk"
 version = "1.10.0"
 dependencies = [
  "base64 0.22.1",
+ "bincode",
  "chrono",
  "crossbeam-channel",
  "hex",

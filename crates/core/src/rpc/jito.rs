@@ -573,7 +573,7 @@ impl Jito for SurfpoolJitoRpc {
             // The context slot is the processed slot of the state the sandbox clones.
             let (read, bundle_sandbox) = ctx.svm_locker.with_svm_reader(|svm_reader| {
                 let read = svm_reader.read_slot(Some(CommitmentConfig::processed()), None)?;
-                Ok::<_, Error>((read, svm_reader.clone_for_bundle_sandbox()))
+                Ok::<_, Error>((read, svm_reader.clone_for_bundle_sandbox()?))
             })?;
             let BundleSandbox {
                 svm: sandbox_svm,

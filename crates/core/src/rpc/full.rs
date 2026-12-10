@@ -1837,20 +1837,20 @@ impl Full for SurfpoolFullRpc {
                     let duplicate = svm_reader.processed_slot(&tx).is_some_and(|slot| {
                         slot <= svm_reader.slot_for_commitment(&preflight_commitment)
                     });
-                    if sigverify && tx.verify_with_results().contains(&false) {
+                    Ok::<_, SurfpoolError>(if sigverify && tx.verify_with_results().contains(&false) {
                         Some(TransactionError::SignatureFailure)
                     } else if !svm_reader.is_blockhash_visible_at(
                         tx.message.recent_blockhash(),
                         &preflight_commitment,
-                    ) || (duplicate && !svm_reader.validate_transaction_blockhash(&tx))
+                    ) || (duplicate && !svm_reader.inner.is_historical() && !svm_reader.validate_transaction_blockhash(&tx)?)
                     {
                         Some(TransactionError::BlockhashNotFound)
                     } else if duplicate {
                         Some(TransactionError::AlreadyProcessed)
                     } else {
                         None
-                    }
-                });
+                    })
+                })?;
                 if let Some(error) = preflight_error {
                     return Err(Error {
                         data: Some(
@@ -2070,7 +2070,7 @@ impl Full for SurfpoolFullRpc {
                                 .map(|account| account.as_ref().map(SimulationAccountSnapshot::new))
                         })
                         .collect::<SurfpoolResult<Vec<_>>>()?;
-                    let simulation = svm_reader.simulate_transaction(tx, config.sig_verify);
+                    let simulation = svm_reader.simulate_transaction(tx, config.sig_verify)?;
                     let balances = simulation_balances(
                         svm_reader,
                         &tx_message,
@@ -2123,7 +2123,7 @@ impl Full for SurfpoolFullRpc {
                         config.inner_instructions,
                         &tx_message,
                         Some(&loaded_addresses_data),
-                        Some(loaded_accounts_data_size),
+                        loaded_accounts_data_size,
                     )
                 }
                 Err(tx_info) => get_simulate_transaction_result(
@@ -2134,7 +2134,7 @@ impl Full for SurfpoolFullRpc {
                     config.inner_instructions,
                     &tx_message,
                     Some(&loaded_addresses_data),
-                    Some(loaded_accounts_data_size),
+                    loaded_accounts_data_size,
                 ),
             };
 
@@ -2594,7 +2594,7 @@ impl Full for SurfpoolFullRpc {
             let read = svm_reader.read_slot(config.commitment, config.min_context_slot)?;
             // Agave checks the blockhash queue of the bank at the commitment.
             Ok(read.respond(
-                svm_reader.check_blockhash_is_recent(&hash)
+                svm_reader.check_blockhash_is_recent(&hash)?
                     && svm_reader
                         .is_blockhash_visible_at(&hash, &config.commitment.unwrap_or_default()),
             ))
@@ -2614,7 +2614,7 @@ impl Full for SurfpoolFullRpc {
         let svm_locker = meta.get_svm_locker()?;
         svm_locker.with_svm_reader(|svm_reader| {
             let read = svm_reader.read_slot(config.commitment, config.min_context_slot)?;
-            Ok(read.respond(Some(svm_reader.estimate_fee_for_message(&message)?)))
+            Ok(read.respond(svm_reader.estimate_fee_for_message(&message)?))
         })
     }
 
