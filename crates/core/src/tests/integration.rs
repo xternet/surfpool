@@ -5485,7 +5485,7 @@ fn time_travel_to_a_slot_at_a_time(alpenglow: bool) {
     // The gap adds no confirmations; Alpenglow has already finalized the transaction.
     assert_eq!(status.confirmations, if alpenglow { None } else { Some(3) });
 
-    let clock = svm_locker.with_svm_reader(|svm| svm.inner.get_sysvar::<Clock>());
+    let clock = svm_locker.with_svm_reader(|svm| svm.inner.read_sysvar::<Clock>().expect("local sysvar"));
     assert_eq!(
         (clock.slot, clock.unix_timestamp),
         (landing, a_day_ago as i64)
@@ -5504,7 +5504,7 @@ fn time_travel_to_a_slot_at_a_time(alpenglow: bool) {
     let landed = travel(open)
         .expect("time travel should succeed")
         .absolute_slot;
-    let clock = svm_locker.with_svm_reader(|svm| svm.inner.get_sysvar::<Clock>());
+    let clock = svm_locker.with_svm_reader(|svm| svm.inner.read_sysvar::<Clock>().expect("local sysvar"));
     assert_eq!((landed, clock.slot), (open + 1, open + 1));
     assert!(
         travel(u64::MAX).is_err(),
@@ -8017,7 +8017,7 @@ async fn finalization_follows_the_alpenglow_feature(test_type: TestType, alpengl
     let finalized_slot = svm.slot_for_commitment(&CommitmentConfig::finalized());
     assert!(
         svm.inner
-            .get_sysvar::<solana_slot_hashes::SlotHashes>()
+            .read_sysvar::<solana_slot_hashes::SlotHashes>().expect("local sysvar")
             .get(&finalized_slot)
             .is_some()
     );
@@ -13242,6 +13242,7 @@ async fn test_send_transaction_resend_of_processed_transaction(test_type: TestTy
     tokio::time::timeout(Duration::from_secs(30), async {
         while svm_locker
             .with_svm_reader(|svm_reader| svm_reader.check_blockhash_is_recent(&blockhash))
+            .expect("local backend")
         {
             simnet_commands_tx
                 .send(SimnetCommand::SlotForward(None))

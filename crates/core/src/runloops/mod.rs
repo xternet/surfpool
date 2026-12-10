@@ -221,6 +221,14 @@ pub async fn start_local_surfnet_runloop(
     // A historical surfnet has no datasource: SVM Replay supplies every account, pinned to
     // the boundary, and nothing is read from a current chain.
     let historical = svm_locker.is_historical();
+    if historical && simnet.genesis_hash.is_some() {
+        return Err(SurfpoolError::historical(
+            "UNSUPPORTED_IN_HISTORICAL_MODE",
+            "the historical genesis hash is pinned by SVM Replay and cannot be overridden",
+            None,
+        )
+        .into());
+    }
     let remote_rpc_client = match simnet.offline_mode || historical {
         true => None,
         false => Some(SurfnetRemoteClient::try_new(

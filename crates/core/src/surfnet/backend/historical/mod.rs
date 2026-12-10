@@ -1097,7 +1097,7 @@ for line in sys.stdin:
                     );
                 }
                 assert_eq!((svm.get_latest_absolute_slot(), svm.updated_at), before);
-                assert!(svm.landings.is_empty());
+                assert!(!svm.has_local_landings_for_tests());
             });
             assert!(ipc_requests(&dir).is_empty());
         }

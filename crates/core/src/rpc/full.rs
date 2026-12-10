@@ -4395,6 +4395,7 @@ mod tests {
         );
         let execution = locker
             .with_svm_writer(|svm| svm.send_transaction(tx, false, false))
+            .expect("local backend")
             .unwrap();
         let live_after_execution = locker.with_svm_reader(|svm| {
             keys.iter()
@@ -4408,7 +4409,7 @@ mod tests {
         assert_eq!(result.fee, Some(execution.fee));
         assert_eq!(
             result.loaded_accounts_data_size,
-            Some(execution.loaded_accounts_data_size)
+            execution.loaded_accounts_data_size
         );
         assert_eq!(result.post_balances.as_ref(), Some(&live_after_execution));
     }
@@ -5493,6 +5494,7 @@ mod tests {
         }
         let direct = locker
             .with_svm_reader(|svm| svm.simulate_transaction(tx.clone(), sig_verify))
+            .expect("local backend")
             .unwrap_err();
         match case {
             "poor_payer" => {
@@ -5542,7 +5544,7 @@ mod tests {
         assert_eq!(result.fee, expected_fee);
         assert_eq!(
             result.loaded_accounts_data_size,
-            Some(direct.meta.loaded_accounts_data_size)
+            direct.meta.loaded_accounts_data_size
         );
         if case == "signature" {
             assert_eq!(result.pre_balances, None);
@@ -5569,6 +5571,7 @@ mod tests {
         if let Some(fee) = expected_fee {
             let sent = locker
                 .with_svm_writer(|svm| svm.send_transaction(tx, false, false))
+                .expect("local backend")
                 .unwrap_err();
             assert_eq!(sent.meta.fee, fee);
             locker.with_svm_reader(|svm| {

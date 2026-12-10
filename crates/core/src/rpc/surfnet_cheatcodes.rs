@@ -5566,7 +5566,7 @@ mod tests {
             client
                 .context
                 .svm_locker
-                .with_svm_reader(|svm| svm.inner.get_sysvar::<solana_clock::Clock>())
+                .with_svm_reader(|svm| svm.inner.read_sysvar::<solana_clock::Clock>().expect("local sysvar"))
         };
         let before = clock();
         let forged = solana_clock::Clock {
@@ -6221,6 +6221,7 @@ mod tests {
             .with_svm_writer(|svm| svm.send_transaction(transaction.into(), false, false));
         assert_eq!(
             change_owner_result
+                .expect("local backend")
                 .expect_err("a Token-2022 ATA must reject owner changes")
                 .err,
             solana_transaction_error::TransactionError::InstructionError(

@@ -2090,6 +2090,11 @@ impl SurfnetSvm {
         Ok(self.latest_epoch_info.clone())
     }
 
+    #[cfg(test)]
+    pub(super) fn has_local_landings_for_tests(&self) -> bool {
+        !self.landings.is_empty()
+    }
+
     /// The parent of the block at `slot`: the slot before it, unless a time travel landed there.
     fn parent_slot(&self, slot: Slot) -> Slot {
         self.landings
@@ -5863,7 +5868,7 @@ mod tests {
         }
 
         let slot = svm.get_latest_absolute_slot();
-        let clock = svm.inner.get_sysvar::<Clock>();
+        let clock = svm.inner.read_sysvar::<Clock>().expect("local sysvar");
         assert_eq!(svm.updated_at / 1_000, clock.unix_timestamp as u64);
         let recomputed = svm
             .calculate_block_time_for_slot(slot)
@@ -7311,7 +7316,7 @@ mod tests {
         assert_eq!(svm.get_latest_absolute_slot(), open);
         assert_eq!(svm.latest_epoch_info.block_height, height);
         assert_eq!(svm.chain_tip, tip);
-        assert_eq!(svm.inner.get_sysvar::<Clock>().slot, open);
+        assert_eq!(svm.inner.read_sysvar::<Clock>().expect("local sysvar").slot, open);
 
         svm.confirm_current_block().unwrap();
         assert_eq!(
@@ -7384,7 +7389,7 @@ mod tests {
         assert_eq!(read(&svm, &blocks), before);
         // SlotHashes holds the open slot and the blocks, each with the blockhash its
         // transactions used (the block before's), and no skipped slot.
-        let slot_hashes = svm.inner.get_sysvar::<solana_slot_hashes::SlotHashes>();
+        let slot_hashes = svm.inner.read_sysvar::<solana_slot_hashes::SlotHashes>().expect("local sysvar");
         let hashes: Vec<_> = blocks[1..]
             .iter()
             .chain([&open])
@@ -7999,12 +8004,12 @@ mod tests {
         svm.latest_epoch_info.absolute_slot = gc_slot - 1;
         svm.latest_epoch_info.slot_index = gc_slot - 1;
         svm.confirm_current_block().unwrap();
-        let mut expected = svm.inner.get_sysvar::<SlotHistory>();
+        let mut expected = svm.inner.read_sysvar::<SlotHistory>().expect("local sysvar");
         expected.add(gc_slot);
 
         svm.confirm_current_block().unwrap();
 
-        assert!(svm.inner.get_sysvar::<SlotHistory>() == expected);
+        assert!(svm.inner.read_sysvar::<SlotHistory>().expect("local sysvar") == expected);
     }
 
     #[test_case(TestType::sqlite(); "with on-disk sqlite db")]
@@ -8345,7 +8350,7 @@ mod tests {
         for _ in 0..5 {
             let opened = svm.updated_at as i64;
             assert_eq!(
-                svm.inner.get_sysvar::<Clock>().unix_timestamp,
+                svm.inner.read_sysvar::<Clock>().expect("local sysvar").unix_timestamp,
                 opened / 1_000
             );
             clock_times.push(opened);
@@ -8399,10 +8404,10 @@ mod tests {
                 recent_blockhashes::ID
             ]
         );
-        assert_eq!(svm.inner.get_sysvar::<SlotHistory>().next_slot, slot + 1);
+        assert_eq!(svm.inner.read_sysvar::<SlotHistory>().expect("local sysvar").next_slot, slot + 1);
 
         let landing = svm.get_latest_absolute_slot() + 100;
-        let clock = svm.inner.get_sysvar::<Clock>();
+        let clock = svm.inner.read_sysvar::<Clock>().expect("local sysvar");
         svm.apply_time_travel(Clock {
             slot: landing,
             ..clock
@@ -8424,7 +8429,7 @@ mod tests {
             svm.confirm_current_block().unwrap();
         }
 
-        let clock = svm.inner.get_sysvar::<Clock>();
+        let clock = svm.inner.read_sysvar::<Clock>().expect("local sysvar");
         assert!(clock.unix_timestamp > 0);
         assert_eq!(clock.unix_timestamp, (svm.updated_at / 1_000) as i64);
     }
@@ -8460,7 +8465,7 @@ mod tests {
             last_block
         );
         // The open slot's SlotHashes entry moved to the landing: no skipped slot has one.
-        let slot_hashes = svm.inner.get_sysvar::<SlotHashes>();
+        let slot_hashes = svm.inner.read_sysvar::<SlotHashes>().expect("local sysvar");
         assert_eq!(
             slot_hashes[..2],
             [(landing, svm.latest_blockhash()), slot_hashes[1]]
@@ -8683,7 +8688,7 @@ mod tests {
         let open_hash = svm.latest_blockhash();
         svm.confirm_current_block().unwrap();
         assert_eq!(
-            svm.inner.get_sysvar::<SlotHashes>()[..2],
+            svm.inner.read_sysvar::<SlotHashes>().expect("local sysvar")[..2],
             [(106, svm.latest_blockhash()), (105, open_hash)]
         );
     }
@@ -10047,7 +10052,7 @@ mod tests {
         svm.slot_time = 1_000;
         svm.updated_at = 1_000_000;
         svm.latest_epoch_info.absolute_slot = 431_998;
-        svm.inner.set_sysvar(&Clock {
+        svm.inner.local_mut_for_tests().set_sysvar(&Clock {
             slot: 431_998,
             epoch_start_timestamp: 7,
             epoch: 0,
@@ -10058,7 +10063,7 @@ mod tests {
         let mut seen = vec![];
         for _ in 0..3 {
             svm.confirm_current_block().unwrap();
-            let clock = svm.inner.get_sysvar::<Clock>();
+            let clock = svm.inner.read_sysvar::<Clock>().expect("local sysvar");
             seen.push((
                 clock.slot,
                 clock.unix_timestamp,
