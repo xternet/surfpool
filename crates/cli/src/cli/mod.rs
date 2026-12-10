@@ -34,6 +34,7 @@ use txtx_core::manifest::WorkspaceManifest;
 use txtx_gql::kit::{helpers::fs::FileLocation, types::frontend::LogLevel};
 
 use crate::{cli::update::handle_update_command, runbook::handle_execute_runbook_command};
+mod diagnostics;
 mod historical;
 mod simnet;
 mod update;
@@ -997,9 +998,9 @@ pub fn main() {
     };
 
     if let Err(e) = handle_command(opts, &ctx) {
-        eprintln!("Error: {e}");
+        e.print();
         std::thread::sleep(std::time::Duration::from_millis(500));
-        process::exit(1);
+        process::exit(e.exit_status());
     }
 }
 
@@ -1016,7 +1017,7 @@ unsafe extern "C" {
     fn daemon(nochdir: i32, noclose: i32) -> i32;
 }
 
-fn handle_command(opts: Opts, ctx: &Context) -> Result<(), String> {
+fn handle_command(opts: Opts, ctx: &Context) -> Result<(), diagnostics::CommandError> {
     match opts.command {
         Command::Simnet(mut cmd) => {
             if cmd.runtime.ci {
@@ -1057,12 +1058,12 @@ fn handle_command(opts: Opts, ctx: &Context) -> Result<(), String> {
                         return Err(format!(
                             "Failed to start surfpool in daemon mode: {}",
                             std::io::Error::last_os_error()
-                        ));
+                        ).into());
                     }
                     info!("Starting surfpool in daemon mode");
                 };
             }
-            hiro_system_kit::nestable_block_on(simnet::handle_start_local_surfnet_command(cmd, ctx))
+            return hiro_system_kit::nestable_block_on(simnet::handle_start_local_surfnet_command(cmd, ctx));
         }
         Command::Stop(cmd) => hiro_system_kit::nestable_block_on(handle_stop_command(cmd)),
         Command::Completions(cmd) => {
@@ -1074,7 +1075,7 @@ fn handle_command(opts: Opts, ctx: &Context) -> Result<(), String> {
         Command::List(cmd) => hiro_system_kit::nestable_block_on(handle_list_command(cmd, ctx)),
         Command::Mcp => hiro_system_kit::nestable_block_on(handle_mcp_command(ctx)),
         Command::Update(cmd) => hiro_system_kit::nestable_block_on(handle_update_command(cmd)),
-    }
+    }.map_err(Into::into)
 }
 
 async fn handle_stop_command(cmd: StopCommand) -> Result<(), String> {

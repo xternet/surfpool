@@ -270,8 +270,9 @@ impl SurfnetInstance {
                     let _ = simnet_commands_tx.send(command);
                 }
                 let session = session.inspect_err(|error| {
-                    self.simnet_events_tx
-                        .error(format!("Historical fork failed to start: {error}"))
+                    if error.historical_source_diagnostic().is_none() {
+                        self.simnet_events_tx.error(format!("Historical fork failed to start: {error}"));
+                    }
                 })?;
                 // However this run ends, a failed attach included, the backend ends with it.
                 let backend = EndsWithRun(session.clone());
@@ -292,8 +293,9 @@ impl SurfnetInstance {
                         )
                     })
                     .inspect_err(|error| {
-                        self.simnet_events_tx
-                            .error(format!("Historical fork failed to start: {error}"))
+                        if error.historical_source_diagnostic().is_none() {
+                            self.simnet_events_tx.error(format!("Historical fork failed to start: {error}"));
+                        }
                     })?;
                 svm.coalesced_slots = self.coalesced_slots.clone();
                 // The historical clock is in place: interfaces waiting for the fork can show it.

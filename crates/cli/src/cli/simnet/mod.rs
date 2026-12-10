@@ -20,7 +20,7 @@ use surfpool_types::{SanitizedConfig, SimnetCommand, SimnetEvent, SimnetEventsTx
 use txtx_core::kit::{channel::Receiver, helpers::fs::FileLocation, types::frontend::BlockEvent};
 use txtx_gql::kit::{indexmap::IndexMap, types::frontend::LogLevel, uuid::Uuid};
 
-use super::{Context, StartSimnet};
+use super::{Context, StartSimnet, diagnostics::CommandError};
 use crate::{
     http::start_studio_and_scenario_server,
     runbook::handle_log_event,
@@ -45,7 +45,7 @@ struct CheckVersionResponse {
 pub async fn handle_start_local_surfnet_command(
     cmd: StartSimnet,
     ctx: &Context,
-) -> Result<(), String> {
+) -> Result<(), CommandError> {
     // Local plugin loading is handled directly by `surfpool-core`.
 
     // We start the simnet as soon as possible. Startup work (account
@@ -207,12 +207,14 @@ pub async fn handle_start_local_surfnet_command(
     let config_copy = config.clone();
 
     let simnet_events_tx_for_thread = simnet_events_tx.clone();
+    let (fatal_tx, fatal_rx) = crossbeam::channel::bounded(1);
     let simnet_handle = hiro_system_kit::thread_named("simnet")
         .spawn(move || {
             let future = instance.run(config_copy, simnet_commands_tx_copy, simnet_commands_rx);
             if let Err(e) = hiro_system_kit::nestable_block_on(future) {
-                // Send the error through the event channel so the main thread can handle it
-                simnet_events_tx_for_thread.aborted(e.to_string());
+                if fatal_tx.send(CommandError::from_runloop(e.as_ref())).is_ok() {
+                    simnet_events_tx_for_thread.aborted(e.to_string());
+                }
             }
             Ok::<(), String>(())
         })
@@ -274,8 +276,7 @@ pub async fn handle_start_local_surfnet_command(
         let initial_transactions = loop {
             match simnet_events_rx.recv() {
                 Ok(SimnetEvent::Aborted(error)) => {
-                    eprintln!("Error: {}", error);
-                    return Err(error);
+                    return Err(fatal_rx.try_recv().unwrap_or_else(|_| error.into()));
                 }
                 Ok(SimnetEvent::Shutdown) => return Ok(()),
                 Ok(SimnetEvent::CoreStarted(initial_transactions)) => break initial_transactions,
@@ -329,8 +330,7 @@ pub async fn handle_start_local_surfnet_command(
     let cmd_cc = cmd.clone();
     let ctx_cc = ctx.clone();
 
-    // service_result carries the Aborted event for startup failures, so the
-    // caller can exit nonzero accordingly.
+    // Aborted closes either frontend. The fatal channel retains the original error.
     let service_result = start_service(
         cmd_cc,
         simnet_events_rx,
@@ -368,7 +368,10 @@ pub async fn handle_start_local_surfnet_command(
         }
     }
 
-    service_result
+    match fatal_rx.try_recv() {
+        Ok(error) => Err(error),
+        Err(_) => service_result.map_err(Into::into),
+    }
 }
 
 /// Parses declared clone addresses, keeping the ones that parse and describing
@@ -529,10 +532,7 @@ fn log_events(
                             }
                         }
                     }
-                    SimnetEvent::Aborted(error) => {
-                        error!("{}", error);
-                        return Err(error);
-                    }
+                    SimnetEvent::Aborted(error) => return Err(error),
                     SimnetEvent::CoreStarted(_) => {}
                     SimnetEvent::Connected(_rpc_url) => {}
                     SimnetEvent::Shutdown => {

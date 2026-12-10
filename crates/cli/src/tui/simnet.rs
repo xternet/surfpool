@@ -454,18 +454,17 @@ pub fn start_app(
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
 
-    if let Err(err) = res {
-        println!("{err:?}");
-    }
-
-    Ok(())
+    res.map_err(Into::into)
 }
 
-fn run_app<B: Backend<Error = io::Error>>(
+fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
     mut app: App,
     should_exit: Arc<AtomicBool>,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
     let (tx, rx) = unbounded();
     let rpc_api_url = match app.displayed_url {
         DisplayedUrl::Datasource(ref config) | DisplayedUrl::Historical(ref config) => {
@@ -599,9 +598,7 @@ fn run_app<B: Backend<Error = io::Error>>(
                                     app.successful_transactions += 1;
                                 }
                             }
-                            SimnetEvent::Aborted(_error) => {
-                                break;
-                            }
+                            SimnetEvent::Aborted(error) => return Err(io::Error::other(error.clone())),
                             SimnetEvent::CoreStarted(_) => {}
                             SimnetEvent::Connected(_) => {}
                             SimnetEvent::Shutdown => {
@@ -826,7 +823,7 @@ fn run_app<B: Backend<Error = io::Error>>(
         }
 
         app.update_blink_state();
-        terminal.draw(|f| ui(f, &mut app))?;
+        terminal.draw(|f| ui(f, &mut app)).map_err(io::Error::other)?;
     }
 }
 

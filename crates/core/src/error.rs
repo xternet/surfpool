@@ -25,6 +25,15 @@ pub type SurfpoolResult<T> = std::result::Result<T, SurfpoolError>;
 #[derive(Debug, Clone)]
 pub struct SurfpoolError(Error);
 
+/// The source error envelope carried from SVM Replay through an owned startup.
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoricalSourceDiagnostic {
+    pub code: String,
+    pub message: String,
+    pub details: serde_json::Value,
+}
+
+
 impl From<SurfpoolError> for String {
     fn from(e: SurfpoolError) -> Self {
         e.0.to_string()
@@ -478,6 +487,19 @@ impl SurfpoolError {
     /// The typed code of a historical backend failure (see [`Self::historical`]).
     pub fn historical_code(&self) -> Option<&str> {
         self.0.data.as_ref()?.get("code")?.as_str()
+    }
+
+    pub fn historical_source_diagnostic(&self) -> Option<HistoricalSourceDiagnostic> {
+        let code = self.historical_code()?;
+        if !(code.starts_with("SOURCE_") || code == "RESOURCE_LIMITED") {
+            return None;
+        }
+        let (typed_code, message) = self.0.message.split_once(": ")?;
+        Some(HistoricalSourceDiagnostic {
+            code: typed_code.to_owned(),
+            message: message.to_owned(),
+            details: self.0.data.as_ref()?.get("details")?.clone(),
+        })
     }
 
     /// What historical mode cannot answer truthfully, such as a complete account scan at a
