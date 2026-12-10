@@ -31,10 +31,6 @@ use crate::{
     },
 };
 
-/// What the local faucet of a historical fork starts with: an explicit balance override,
-/// visible in the session state, never a historical account.
-const HISTORICAL_FAUCET_LAMPORTS: u64 = 1_000_000_000 * super::local::LAMPORTS_PER_SOL;
-
 /// The sysvars Surfpool reads itself on a historical fork, decoded from SVM Replay's accounts.
 /// Each must exist there; any other sysvar is read from SVM Replay on demand like every account.
 #[derive(Clone, Debug, PartialEq)]
@@ -239,6 +235,13 @@ impl HistoricalFork {
             true => self.vm.send(&tx),
             false => self.vm.send_unverified(&tx),
         }
+    }
+
+    pub(crate) fn send_simulated(
+        &self,
+        tx: &VersionedTransaction,
+    ) -> SurfpoolResult<TransactionResult> {
+        self.vm.send_simulated(tx)
     }
 
     /// Simulates through SVM Replay, which verifies signatures when `sig_verify` and returns the
@@ -708,12 +711,26 @@ mod tests {
     use super::{Pins, Position, query};
 
     #[cfg(unix)]
+    mod scenarios;
+
+    #[cfg(unix)]
+    mod clock;
+
+    #[cfg(unix)]
+    mod slot_stream;
+
+    #[cfg(unix)]
+    mod tokens;
+
+    #[cfg(unix)]
     mod security_admission {
         use super::*;
 
         // A deterministic IPC peer exercises Surfpool's real admission paths without native
         // execution or provider traffic. Every request is retained to prove refusal ordering.
-        fn ipc_fixture(count: usize) -> (super::super::HistoricalFork, tempfile::TempDir) {
+        pub(super) fn ipc_fixture(
+            count: usize,
+        ) -> (super::super::HistoricalFork, tempfile::TempDir) {
             use std::sync::Arc;
 
             use super::super::{HistoricalFork, HistoricalLaunch, HistoricalVm, StateView, client};
@@ -735,7 +752,9 @@ for line in sys.stdin:
         print(json.dumps({'id':req['id'],'result':None}), flush=True)
         break
     with open(log, 'a') as out: out.write(json.dumps(req) + '\n')
-    if isinstance(op, dict) and 'archive' in op:
+    if op == 'fork': result = {'branch':1}
+    elif op == 'close': result = None
+    elif isinstance(op, dict) and 'archive' in op:
         kind = op['archive']['kind']
         if kind == 'tokenAccountsByOwner': result = {'accounts':keys}
         elif kind == 'tokenHolders': result = {'holders':[], 'touched':keys, 'mintAtParent':False, 'complete':True}
@@ -743,7 +762,9 @@ for line in sys.stdin:
     elif isinstance(op, dict) and 'peek' in op:
         result = [{'loaded':False} for _ in op['peek']['pubkeys']]
     elif isinstance(op, dict) and op.get('command', {}).get('method') == 'accounts':
-        if len(keys) == 2 and not blocked:
+        pause = os.path.join(os.path.dirname(log), 'pause-account')
+        selected = os.path.exists(pause) and open(pause).read() in op['command']['params']['pubkeys']
+        if (len(keys) == 2 or selected) and not blocked:
             blocked = True
             open(os.path.join(os.path.dirname(log), 'read-started'), 'x').close()
             release = os.path.join(os.path.dirname(log), 'release-read')
@@ -752,7 +773,20 @@ for line in sys.stdin:
                 if time.monotonic() > deadline: raise TimeoutError('test read was not released')
                 time.sleep(0.005)
         result = [None for _ in op['command']['params']['pubkeys']]
-    elif isinstance(op, dict) and op.get('command', {}).get('method') in ('send', 'rpcSend', 'overrideAccounts'):
+    elif isinstance(op, dict) and op.get('command', {}).get('method') == 'latestBlockhash':
+        result = {'blockhash':'11111111111111111111111111111111', 'lastValidBlockHeight':150}
+    elif isinstance(op, dict) and op.get('command', {}).get('method') == 'feeForMessage':
+        result = 5000
+    elif isinstance(op, dict) and op.get('command', {}).get('method') == 'setBalance':
+        result = None
+    elif isinstance(op, dict) and op.get('command', {}).get('method') == 'rpcSend' and req['branch'] == 1:
+        result = {'output':{'normalizedError':None,'logs':[],'computeUnits':0,
+                  'fee':'5000','returnData':None,'instructionTrace':{'groups':[]}}}
+    elif isinstance(op, dict) and op.get('command', {}).get('method') == 'rpcSimulate' and os.path.exists(os.path.join(os.path.dirname(log), 'reject-expired')):
+        result = {'output':{'normalizedError':json.dumps('BlockhashNotFound'),
+                  'logs':[],'computeUnits':0,'fee':None,'returnData':None,
+                  'instructionTrace':{'groups':[]}}}
+    elif isinstance(op, dict) and op.get('command', {}).get('method') in ('send', 'rpcSend', 'rpcSimulate', 'overrideAccounts'):
         if op['command']['method'] == 'overrideAccounts':
             installs += 1
             if len(keys) == 1 and installs > 1:
@@ -801,7 +835,7 @@ for line in sys.stdin:
             (fork, dir)
         }
 
-        fn ipc_requests(dir: &tempfile::TempDir) -> Vec<serde_json::Value> {
+        pub(super) fn ipc_requests(dir: &tempfile::TempDir) -> Vec<serde_json::Value> {
             match std::fs::read_to_string(dir.path().join("requests.jsonl")) {
                 Ok(lines) => lines
                     .lines()
@@ -810,6 +844,45 @@ for line in sys.stdin:
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => vec![],
                 Err(error) => panic!("cannot read IPC transcript: {error}"),
             }
+        }
+
+        #[test]
+        fn unsigned_bundle_steps_require_engine_lifetime_admission() {
+            let (fork, dir) = ipc_fixture(0);
+            let error = fork
+                .send_simulated(&solana_transaction::versioned::VersionedTransaction::default())
+                .unwrap_err();
+            assert_eq!(error.historical_code(), Some("TEST_RUNTIME_REFUSAL"));
+            let requests = ipc_requests(&dir);
+            assert_eq!(requests.len(), 1, "refusal must prevent an unverified send");
+            assert_eq!(requests[0]["op"]["command"]["method"], "rpcSimulate");
+            assert_eq!(requests[0]["op"]["command"]["params"]["sigVerify"], false);
+            assert_eq!(
+                requests[0]["op"]["command"]["params"]["replaceRecentBlockhash"],
+                false
+            );
+        }
+
+        #[test]
+        fn unsigned_bundle_preserves_engine_lifetime_rejection_without_sending() {
+            let (fork, dir) = ipc_fixture(0);
+            std::fs::write(dir.path().join("reject-expired"), b"").unwrap();
+            let tx = solana_transaction::versioned::VersionedTransaction {
+                signatures: vec![Default::default()],
+                ..Default::default()
+            };
+            let failure = fork.send_simulated(&tx).unwrap().unwrap_err();
+            assert_eq!(
+                failure.err,
+                solana_transaction_error::TransactionError::BlockhashNotFound
+            );
+            let requests = ipc_requests(&dir);
+            assert_eq!(
+                requests.len(),
+                1,
+                "rejection must prevent an unverified send"
+            );
+            assert_eq!(requests[0]["op"]["command"]["method"], "rpcSimulate");
         }
 
         #[test]
@@ -845,6 +918,44 @@ for line in sys.stdin:
                 ipc_requests(&dir)[0]["op"]["command"]["method"],
                 "send",
                 "instruction-prefix profiling still uses the disposable executor"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn review_historical_genesis_override_refused_before_runloop_start() {
+            use crate::{rpc::full::SurfpoolFullRpc, tests::helpers::TestSetup};
+            let setup = TestSetup::new(SurfpoolFullRpc);
+            let (fork, dir) = ipc_fixture(0);
+            setup.context.svm_locker.with_svm_writer(|svm| {
+                svm.inner = crate::surfnet::backend::Backend::historical(fork)
+            });
+            let (commands, receiver) = crossbeam_channel::unbounded();
+            commands
+                .send(surfpool_types::SimnetCommand::Terminate(None))
+                .unwrap();
+            let (_geyser, geyser_rx) = crossbeam_channel::unbounded();
+            let result = crate::runloops::start_local_surfnet_runloop(
+                setup.context.svm_locker,
+                surfpool_types::SurfpoolConfig {
+                    simnets: vec![surfpool_types::SimnetConfig {
+                        genesis_hash: Some(solana_hash::Hash::new_unique()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                commands,
+                receiver,
+                geyser_rx,
+            )
+            .await;
+            let error = result.expect_err("a historical genesis hash is source-pinned");
+            assert!(
+                error.to_string().contains("UNSUPPORTED_IN_HISTORICAL_MODE"),
+                "{error}"
+            );
+            assert!(
+                ipc_requests(&dir).is_empty(),
+                "invalid configuration must not reach the backend"
             );
         }
 
@@ -1051,6 +1162,52 @@ for line in sys.stdin:
                     .filter(|r| r["op"]["command"]["method"] == "overrideAccounts")
                     .count(),
                 2
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn historical_program_upload_holds_one_write_lock() {
+            use crate::{rpc::full::SurfpoolFullRpc, tests::helpers::TestSetup};
+            let setup = TestSetup::new(SurfpoolFullRpc);
+            let (fork, dir) = ipc_fixture(0);
+            setup.context.svm_locker.with_svm_writer(|svm| {
+                svm.inner = crate::surfnet::backend::Backend::historical(fork)
+            });
+            let locker = setup.context.svm_locker.clone();
+            let program = Pubkey::new_unique();
+            let data_address = solana_loader_v3_interface::get_program_data_address(&program);
+            std::fs::write(dir.path().join("pause-account"), data_address.to_string()).unwrap();
+            let upload = tokio::spawn({
+                let locker = locker.clone();
+                async move {
+                    locker
+                        .write_program(
+                            program,
+                            None,
+                            0,
+                            crate::surfnet::noop_program::NOOP_PROGRAM_ELF,
+                            &None,
+                        )
+                        .await
+                }
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while !dir.path().join("read-started").exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "authority read did not start"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let exclusive = locker.0.try_read().is_err();
+            std::fs::write(dir.path().join("release-read"), "release").unwrap();
+            assert_eq!(
+                upload.await.unwrap().unwrap_err().historical_code(),
+                Some("TEST_RUNTIME_REFUSAL")
+            );
+            assert!(
+                exclusive,
+                "another upload must not stage between completion and installation"
             );
         }
 

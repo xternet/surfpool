@@ -7,20 +7,24 @@
 //! It owns no store, index or event: those stay in `SurfnetSvm`'s workflows.
 
 use agave_feature_set::FeatureSet;
-use solana_clock::Clock;
+use solana_clock::{Clock, Slot};
 use solana_epoch_schedule::EpochSchedule;
+use solana_pubkey::Pubkey;
 use solana_slot_hashes::MAX_ENTRIES as MAX_SLOT_HASHES_ENTRIES;
-use solana_sysvar::last_restart_slot::LastRestartSlot;
+use solana_sysvar::{last_restart_slot::LastRestartSlot, slot_history::SlotHistory};
 
 use super::{
-    BlockIdentifier, FINALIZATION_SLOT_THRESHOLD,
+    BlockIdentifier, GeyserEvent,
     backend::LocalBackend,
-    svm::{MAX_RECENT_BLOCKHASHES_STANDARD, SurfnetSvm, synthetic_blockhash_for_slot},
+    svm::{MAX_RECENT_BLOCKHASHES_STANDARD, SurfnetSvm},
 };
 use crate::{
     error::{SurfpoolError, SurfpoolResult},
-    types::SyntheticBlockhash,
+    helpers::time_travel::clock_for_slot,
+    types::{GeyserAccountUpdate, SyntheticBlockhash},
 };
+
+mod time_travel;
 
 impl SurfnetSvm {
     /// The local VM this policy acts on. A historical fork refuses it: its clock, blockhashes and
@@ -70,40 +74,40 @@ impl SurfnetSvm {
 
         // 2. Reconstruct SlotHashes - maps absolute slots to blockhashes.
         // The local ledger starts at genesis_slot, but finalized commitment is
-        // reported as current_slot - FINALIZATION_SLOT_THRESHOLD. During the
+        // reported using the active finalization depth. During the
         // initial warmup this points before genesis_slot, so seed those
         // synthetic slots into SlotHashes while preserving the local hash
         // mapping for genesis_slot and later.
-        let slot_hash_start_index =
-            current_index.saturating_sub(MAX_SLOT_HASHES_ENTRIES as u64 - 1);
-        let local_start_absolute_slot = slot_hash_start_index + self.genesis_slot;
-        let finalized_start_absolute_slot =
-            current_absolute_slot.saturating_sub(FINALIZATION_SLOT_THRESHOLD);
-        let earliest_retained_slot =
-            current_absolute_slot.saturating_sub(MAX_SLOT_HASHES_ENTRIES as u64 - 1);
-        let start_absolute_slot = local_start_absolute_slot
-            .min(finalized_start_absolute_slot)
-            .max(earliest_retained_slot);
-        let slot_hashes_vec: Vec<_> = (start_absolute_slot..=current_absolute_slot)
+        let finalized =
+            self.slot_for_commitment(&solana_commitment_config::CommitmentConfig::finalized());
+        let runs = self.block_runs(self.genesis_slot.min(finalized), current_absolute_slot);
+        let slot_hashes_vec: Vec<_> = runs
+            .into_iter()
             .rev()
-            .map(|slot| {
-                (
-                    slot,
-                    *synthetic_blockhash_for_slot(slot, self.genesis_slot).hash(),
-                )
+            .flat_map(|run| run.rev())
+            .take(MAX_SLOT_HASHES_ENTRIES)
+            .zip(1..)
+            .map(|(slot, depth)| {
+                let index = current_index.wrapping_sub(depth);
+                (slot, *SyntheticBlockhash::new(index).hash())
             })
             .collect();
         let slot_hashes = SlotHashes::new(&slot_hashes_vec);
         self.local_vm()?.set_sysvar(&slot_hashes);
 
         // 3. Reconstruct Clock using absolute slot
-        let unix_timestamp = self.calculate_block_time_for_slot(current_absolute_slot) / 1_000;
+        let unix_timestamp = self
+            .calculate_block_time_for_slot(current_absolute_slot)
+            .saturating_sub(self.block_time_lag())
+            / 1_000;
         let clock = Clock {
-            slot: current_absolute_slot,
-            epoch: self.latest_epoch_info.epoch,
-            unix_timestamp: unix_timestamp as i64,
-            epoch_start_timestamp: 0,
-            leader_schedule_epoch: 0,
+            epoch_start_timestamp: (unix_timestamp as i64).min((self.updated_at / 1_000) as i64),
+            ..clock_for_slot(
+                current_absolute_slot,
+                unix_timestamp as i64,
+                None,
+                &self.inner.epoch_schedule(),
+            )
         };
         self.local_vm()?.set_sysvar(&clock);
         Ok(())
@@ -167,6 +171,35 @@ impl SurfnetSvm {
             self.chain_tip.index + 1,
             new_synthetic_blockhash_str.as_str(),
         ))
+    }
+
+    /// Records a closed local slot before Geyser receives the block's metadata.
+    pub(super) fn record_local_slot_history(&mut self, slot: Slot) -> SurfpoolResult<()> {
+        let vm = self.local_vm()?;
+        let mut history = vm.get_sysvar::<SlotHistory>();
+        history.add(slot);
+        vm.set_sysvar(&history);
+        Ok(())
+    }
+
+    /// Streams local sysvar images without reading or mutating a historical fork.
+    pub(super) fn stream_local_sysvars(
+        &mut self,
+        slot: Slot,
+        sysvars: [Pubkey; 2],
+    ) -> SurfpoolResult<()> {
+        for pubkey in sysvars {
+            let Some(account) = self.local_vm()?.get_account_no_db(&pubkey) else {
+                continue;
+            };
+            let write_version = self.increment_write_version();
+            self.geyser_events_tx
+                .send(GeyserEvent::UpdateAccount(
+                    GeyserAccountUpdate::block_update(pubkey, account, slot, write_version),
+                ))
+                .ok();
+        }
+        Ok(())
     }
 
     /// The local VM's own settings (its log limit), from the surfnet's configuration.

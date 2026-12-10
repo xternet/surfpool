@@ -20,8 +20,8 @@ use solana_message::{
 };
 use solana_program_option::COption;
 use solana_pubkey::Pubkey;
-use solana_sdk_ids::sysvar;
 use solana_runtime_transaction::transaction_meta::TransactionConfiguration;
+use solana_sdk_ids::sysvar;
 use solana_slot_hashes::SlotHashes;
 #[allow(deprecated)]
 use solana_sysvar::recent_blockhashes::RecentBlockhashes;
@@ -542,6 +542,7 @@ fn create_native_mint(svm: &mut LocalBackend) {
 }
 #[cfg(test)]
 mod tests {
+    use ed25519_dalek::Signer as DalekSigner;
     use solana_compute_budget_interface::ComputeBudgetInstruction;
     use solana_ed25519_program::new_ed25519_instruction_with_signature;
     use solana_keypair::Keypair;
@@ -555,11 +556,13 @@ mod tests {
         payer: &Keypair,
         blockhash: solana_hash::Hash,
     ) -> VersionedTransaction {
+        let payer_dalek = ed25519_dalek::Keypair::from_bytes(&payer.to_bytes())
+            .expect("failed to create dalek keypair");
         let message = b"surfpool ed25519 precompile regression";
-        let signature = payer.sign_message(message);
+        let signature = payer_dalek.sign(message);
         let ed25519_ix = new_ed25519_instruction_with_signature(
             message,
-            signature.as_array(),
+            &signature.to_bytes(),
             payer.pubkey().as_array(),
         );
         let compute_budget_ixs = [
