@@ -1,3 +1,13 @@
+# Surfpool with SVM Replay
+
+Start a local Solana validator at the state immediately after a mainnet slot or transaction. Run a test against that state and inspect the result over local RPC.
+
+This is an independent fork of [upstream Surfpool](https://github.com/solana-foundation/surfpool). The instructions below the divider describe upstream.
+
+**[Download 1.10.0+svm-replay](https://github.com/xternet/surfpool/releases/tag/v1.10.0-svm-replay)** · [Install and run a historical test](SVM-REPLAY.md) · [Build source](https://github.com/xternet/surfpool/commit/6c53a6225ecb84db750a4b08207096208310eb18)
+
+---
+
 <div align="center">
   <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/solana-foundation/surfpool/main/doc/assets/surfpool-github-hero-dark.png">
